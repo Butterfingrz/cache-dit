@@ -81,6 +81,27 @@ python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
 
 The native backend keeps the exact TorchAO granularity semantics: `float8_per_row` means per-token activations and per-output-channel weights (per-col of the mathematical `B`), `float8_per_tensor` uses one scale for the whole tensor, and `float8_per_block` uses activation blocks of `(1, 128)` and weight blocks of `(128, 128)` with a rescale after every 128 K elements. The low-level `fp8_gemm` accepts `use_native`; leave it enabled for the default CUTLASS path, or disable it to compare per-row/per-tensor against `torch._scaled_mm`.
 
+### SM120 rowwise TP overlap
+
+For native FP8 checkpoints, rowwise TP splits K across ranks. Each rank quantizes its full local activation once. A prepared plan overlaps row segments of the scaled CUTLASS GEMM with PCIe AllReduce. All three native FP8 modes produce BF16, reduce the padded output, then crop to the logical width and add bias once.
+
+On a single-PHB system, call `configure_fp8_phb_transport(max_message_bytes)` on each rank **before** initializing NCCL. Use the largest complete per-rank message in the job, including padding (`2 * M * Npad` for BF16). An unknown bound (`None`) or one over 256 KiB sets an NCCL distance ceiling of PXB so PHB traffic uses staged transport. A known bound of at most 256 KiB permits PHB direct writes. The helper respects stricter job settings.
+
+After the TP planner has sharded the model, pass its TP process group and the flattened row counts M used by inference. All ranks enter before compilation or CUDA Graph capture and exit after the last replay.
+
+```python
+from cache_dit.quantization import native_fp8_overlap
+
+with native_fp8_overlap(transformer, tp_mesh.get_group(), row_sizes=[1, 97]):
+    output = transformer(**model_inputs)
+```
+
+Automatic overlap requires a peer-accessible SM120 TP2 group, an SM120a CUDA wheel and PyTorch ordered custom-op effects. Other row counts and ineligible plans use the whole native GEMM and one NCCL SUM. TP4/TP8 and large direct writes are explicit single-node experiments using `isolated_tp=True` with the entire job in one TP group.
+
+#### TODO
+
+Before enabling larger groups automatically, measure the full-message crossover on four RTX PRO 6000 GPUs connected by a PCIe 5.0 ×16 switch. Compare layer outputs, denoising trajectories and final images on that TP4 system and on an eight-GPU TP group.
+
 ### Native FP8 Fused MLP
 
 The cache-dit FP8 backend can fuse supported FeedForward structures after online module replacement. Set `QuantizeConfig(fp8_fused_mlp=True)` or pass `--quantize-config fp8_fused_mlp=true` together with `backend=cache_dit`. The option is disabled by default and is rejected for TorchAO, SVDQ, and native NVFP4 configurations.

@@ -10,6 +10,8 @@ Do not apply these optimizations without re-running the current benchmark and NC
 > `fp8_gemm(a, b, a_scale, b_scale, bias=None, mode="per_row", use_native=True)`.
 > Read the earlier sections for the reasoning and the measurements, not for the API.
 
+For rowwise TP overlap on SM120, follow the [TP group setup and routing rules](../../../../docs/user_guide/QUANTIZATION.md#sm120-rowwise-tp-overlap). Changes to row segmentation must preserve the original rank-local scale tables, BF16 rounding before SUM and one bias after SUM. Run `tests/quantization/test_native_fp8_tp_shard.py` and `tests/kernels/test_tp2_bf16_pcie.py` on a peer-accessible GPU pair.
+
 ## Environment and artifacts
 
 - GPU: NVIDIA RTX PRO 5000 72GB Blackwell, sm120a.
