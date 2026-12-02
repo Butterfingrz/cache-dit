@@ -15,6 +15,8 @@ from cache_dit.distributed.transformers.register import TensorParallelismPlanner
 from cache_dit.kernels import cuda_ext_is_available
 from cache_dit.kernels.fp8 import fp8_gemm, fp8_quantize, fp8_quantize_torch
 from cache_dit.quantization.fp8.linear import QW8A8Linear
+from cache_dit.quantization import native_fp8_overlap
+from cache_dit.quantization import native_shard
 from cache_dit.quantization.native_shard import dequantize_native_weights
 from cache_dit.quantization.serialization import save_quantized_component
 
@@ -138,3 +140,87 @@ def test_rowwise_reduces_padded_bf16(tmp_path: Path) -> None:
     for k, n, bias in TP_CASES:
       _save_checkpoint(tmp_path / f"{mode}-{k}-{n}-{bias}", mode, k, n, bias)
   torch.multiprocessing.spawn(_run_rowwise, args=(tmp_path, ), nprocs=2)
+
+
+def _check_planned_checkpoint(rank: int, path: Path) -> None:
+  torch.cuda.set_device(rank)
+  device = torch.device("cuda", rank)
+  dist.init_process_group("nccl",
+                          init_method=(path / "rdzv").as_uri(),
+                          rank=rank,
+                          world_size=2,
+                          device_id=device)
+  try:
+    config = cache_dit.ParallelismConfig(tp_size=2)
+    for mode in MODES:
+      # Global K=257 has unequal *padded* local K on the two ranks in all three modes.
+      model = cache_dit.load(nn.Sequential(nn.Linear(257, 17, dtype=torch.bfloat16, device=device)),
+                             str(path / mode))
+      model = RowwisePlanner().apply(model, config)
+      layer = model[0]
+      group = layer._cache_dit_tp_spec.group
+      torch.manual_seed(60)
+      full = torch.randn(1, 97, 257, dtype=torch.bfloat16, device=device)
+      local = full.chunk(2, dim=-1)[rank]
+      baseline = model(full)
+      doubled = model(full * 2)
+      one = model(full[:, :1])
+      with native_fp8_overlap(model, group, [1, 97], isolated_tp=True):
+        with patch.object(native_shard,
+                          "overlap_fp8_scaled_gemm_allreduce",
+                          wraps=native_shard.overlap_fp8_scaled_gemm_allreduce) as fused:
+          for x, expected in ((full, baseline), (local, baseline), (full[:, :1], one)):
+            actual = model(x)
+            torch.testing.assert_close(actual.view(torch.int16),
+                                       expected.view(torch.int16),
+                                       rtol=0,
+                                       atol=0)
+          assert fused.call_count == 3
+          with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as nccl:
+            model(full[:, :5])
+            nccl.assert_called_once()
+            assert nccl.call_args.kwargs["group"] is group
+          assert fused.call_count == 3
+        compiled = torch.compile(model, fullgraph=True)
+        torch.testing.assert_close(compiled(full).view(torch.int16),
+                                   baseline.view(torch.int16),
+                                   rtol=0,
+                                   atol=0)
+        static = full.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+          captured = model(static)
+        for factor, expected in ((2, doubled), (1, baseline)):
+          static.copy_(full * factor)
+          graph.replay()
+          torch.testing.assert_close(captured.view(torch.int16),
+                                     expected.view(torch.int16),
+                                     rtol=0,
+                                     atol=0)
+        del graph
+      assert layer._cache_dit_fp8_plans == {}
+      large_m = 256 * 1024 // (2 * layer.quantized_out_features) + 1
+      large = torch.randn(large_m, 257, device=device, dtype=torch.bfloat16)
+      reference = model(large)
+      with native_fp8_overlap(model, group, [large_m]):
+        assert layer._cache_dit_fp8_plans[large_m] is None
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as nccl:
+          actual = model(large)
+          nccl.assert_called_once()
+          assert nccl.call_args.args[0].nbytes > 256 * 1024
+        torch.testing.assert_close(actual.view(torch.int16),
+                                   reference.view(torch.int16),
+                                   rtol=0,
+                                   atol=0)
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2
+                    or any(torch.cuda.get_device_capability(i) != (12, 0) for i in range(2))
+                    or not all(torch.cuda.can_device_access_peer(i, 1 - i) for i in range(2)),
+                    reason="Requires a peer-accessible SM120 GPU pair")
+def test_scaled_overlap_from_native_checkpoint(tmp_path: Path) -> None:
+  for mode in MODES:
+    _save_checkpoint(tmp_path / mode, mode, 257, 17, True)
+  torch.multiprocessing.spawn(_check_planned_checkpoint, args=(tmp_path, ), nprocs=2)

@@ -6,6 +6,7 @@ from .dispatch import load
 from .dispatch import quantize
 from .dispatch import remove_quantization_stats
 from .fp8 import QW8A8Linear
+from .native_shard import native_fp8_overlap
 from .mxfp4 import MXFP4Linear
 from .mxfp4 import mxfp4_is_available
 from .mxfp4 import quantize_mxfp4

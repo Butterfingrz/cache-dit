@@ -6,11 +6,14 @@ TP plan shards those weights, and each rank re-quantizes its local shard with th
 """
 
 import types
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
 
 from ..kernels import fp8_gemm
+from ..kernels.overlap import _fp8_overlap_plans, overlap_fp8_scaled_gemm_allreduce
 from ..logger import init_logger
 from .fp8.linear import QW8A8Linear
 from .shard import ShardSpec, _all_gather_last_dim, resolve_local_weight, resolve_style_flags
@@ -106,8 +109,12 @@ def _native_shard_forward(self, x: torch.Tensor) -> torch.Tensor:
   bias = self.bias
   if isinstance(self, QW8A8Linear):
     qx, sx = self._quantize_input(local_x)
-    padded = fp8_gemm(qx, self.qweight, sx, self.wscales, mode=self.mode)
-    dist.all_reduce(padded, op=dist.ReduceOp.SUM, group=spec.group)
+    plan = self._cache_dit_fp8_plans.get(qx.size(0))
+    if plan is None:
+      padded = fp8_gemm(qx, self.qweight, sx, self.wscales, mode=self.mode)
+      dist.all_reduce(padded, op=dist.ReduceOp.SUM, group=spec.group)
+    else:
+      padded = overlap_fp8_scaled_gemm_allreduce(qx, self.qweight, sx, self.wscales, plan)
     # Cropping before SUM would leave gaps between successive rows.
     out = padded[:, :self.out_features].view(*local_x.shape[:-1], self.out_features)
     return out if bias is None else out + bias[:self.out_features]
@@ -122,9 +129,41 @@ def _native_shard_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 
 def _install_native_shard(module: torch.nn.Module, spec: ShardSpec) -> None:
+  if spec.is_rowwise and isinstance(module, QW8A8Linear):
+    module._cache_dit_fp8_plans = {}
   module._cache_dit_tp_spec = spec
   module._cache_dit_base_forward = module.forward
   module.forward = types.MethodType(_native_shard_forward, module)
+
+
+@contextmanager
+def native_fp8_overlap(model: torch.nn.Module,
+                       group: dist.ProcessGroup,
+                       row_sizes: Sequence[int],
+                       *,
+                       isolated_tp: bool = False) -> Iterator[torch.nn.Module]:
+  """Prepare rowwise FP8 projections for the given flattened M values on one TP group.
+
+  Every rank enters before compilation/capture and exits after its last graph replay. Unprepared
+  shapes and automatic fallback plans use the original whole GEMM and NCCL group.
+  """
+  rows = tuple(dict.fromkeys(row_sizes))
+  layers = [
+    layer for layer in model.modules() if isinstance(layer, QW8A8Linear)
+    and hasattr(layer, "_cache_dit_fp8_plans") and layer._cache_dit_tp_spec.group is group
+  ]
+  requests = [((m, layer.quantized_out_features, layer.quantized_in_features), layer.mode, None)
+              for layer in layers for m in rows]
+  previous = [layer._cache_dit_fp8_plans for layer in layers]
+  with _fp8_overlap_plans(group, requests, isolated_tp) as keys:
+    try:
+      plan_ids = iter(keys)
+      for layer in layers:
+        layer._cache_dit_fp8_plans = {m: next(plan_ids) for m in rows}
+      yield model
+    finally:
+      for layer, plans in zip(layers, previous):
+        layer._cache_dit_fp8_plans = plans
 
 
 def requantize_native_shards(module: torch.nn.Module) -> int:
