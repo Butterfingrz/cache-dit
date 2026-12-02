@@ -333,6 +333,16 @@ def _required_fp8_sources() -> list[str]:
   ]
 
 
+def _required_overlap_sources() -> list[str]:
+  return [
+    "csrc/kernels/overlap/fp8/bf16.cu",
+    "csrc/kernels/overlap/fp8/workspace.cpp",
+    "csrc/kernels/overlap/fp8/pcie.cu",
+    "csrc/kernels/overlap/fp8/gemm.cu",
+    "csrc/kernels/overlap/fp8/plan.cpp",
+  ]
+
+
 def _required_fp4_sources() -> list[str]:
   return [
     "csrc/kernels/fp4/fp4.cpp",
@@ -405,7 +415,7 @@ def _missing_models_sources() -> list[str]:
   ]
 
 
-def _required_cuda_sources() -> list[str]:
+def _required_cuda_sources(*, include_fp8_overlap: bool = True) -> list[str]:
   """Return every translation unit linked into `cache_dit._C_ops`.
 
   The per-family lists stay separate because `tests/kernels/test_svdquant_source_manifest.py`
@@ -419,6 +429,7 @@ def _required_cuda_sources() -> list[str]:
     "csrc/kernels/ops.cpp",
     *_required_svdquant_sources(),
     *_required_fp8_sources(),
+    *(_required_overlap_sources() if include_fp8_overlap else []),
     *_required_fp4_sources(),
     *_required_ulysses_sources(),
     *_required_attn_sources(),
@@ -679,13 +690,18 @@ def _get_cuda_extension():
   for sm_target in sm_targets:
     nvcc_flags += ["-gencode", f"arch=compute_{sm_target},code=sm_{sm_target}"]
 
+  include_fp8_overlap = "120a" in sm_targets
+
+  # FlashInfer PCIe IPC ABI pinned at 26075a1331ff91530706567b59389c23cc143648.
+  flashinfer_include = ROOT_DIR / "csrc" / "third_party" / "flashinfer" / "include"
   extension = CUDAExtension(
     name="cache_dit._C_ops",
-    sources=_required_cuda_sources(),
+    sources=_required_cuda_sources(include_fp8_overlap=include_fp8_overlap),
+    define_macros=[("CACHE_DIT_FP8_OVERLAP", "1")] if include_fp8_overlap else [],
     depends=[
-      str(path) for path in (ROOT_DIR / "csrc" / "kernels").rglob("*")
-      if path.suffix in {".h", ".cuh"}
-    ],
+      str(path)
+      for path in (ROOT_DIR / "csrc" / "kernels").rglob("*") if path.suffix in {".h", ".cuh"}
+    ] + [str(flashinfer_include / "flashinfer/comm/pcie_ipc_all_reduce.cuh")],
     include_dirs=[
       str(ROOT_DIR / "csrc" / "kernels"),
       str(ROOT_DIR / "csrc" / "kernels" / "svdq"),
@@ -695,6 +711,7 @@ def _get_cuda_extension():
       str(ROOT_DIR / "csrc" / "kernels" / "attn"),
       str(ROOT_DIR / "csrc" / "kernels" / "models"),
       str(ROOT_DIR / "csrc" / "third_party" / "spdlog" / "include"),
+      str(flashinfer_include),
       _get_cutlass_include_dir(),
     ],
     extra_compile_args={
@@ -766,6 +783,9 @@ setup(
   package_dir={"": "src"},
   packages=find_packages(where="src"),
   include_package_data=True,
+  data_files=[("share/cache-dit/flashinfer",
+               ["csrc/third_party/flashinfer/LICENSE", "csrc/third_party/flashinfer/NOTICE"])]
+  if EXT_MODULES else [],
   python_requires=">=3.11",
   ext_modules=EXT_MODULES,
   cmdclass=_get_cmdclass(),

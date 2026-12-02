@@ -27,6 +27,7 @@ ENTRY = "csrc/kernels/ops.cpp"
 _HELPERS = (
   "_required_svdquant_sources",
   "_required_fp8_sources",
+  "_required_overlap_sources",
   "_required_fp4_sources",
   "_required_ulysses_sources",
   "_required_attn_sources",
@@ -120,6 +121,13 @@ def test_cuda_sources_are_unique_and_exist():
   assert not missing, f"_required_cuda_sources() lists files that do not exist: {missing}"
 
 
+def test_overlap_sources_require_sm120a():
+  helpers = _load_helpers()
+  sources = helpers["_required_cuda_sources"]
+  assert set(sources()) - set(sources(include_fp8_overlap=False)) == set(
+    helpers["_required_overlap_sources"]())
+
+
 def test_cuda_sources_start_with_the_pybind_entry_point():
   sources = _load_helpers()["_required_cuda_sources"]()
 
@@ -132,6 +140,7 @@ def test_cuda_sources_are_the_union_of_the_family_lists():
   families = (
     "_required_svdquant_sources",
     "_required_fp8_sources",
+    "_required_overlap_sources",
     "_required_fp4_sources",
     "_required_ulysses_sources",
     "_required_attn_sources",
@@ -151,6 +160,7 @@ def test_pybind_entry_point_registers_every_family():
   for registrar in (
       "cache_dit::attn::register_attn_ops",
       "cache_dit::fp8::register_fp8_ops",
+      "cache_dit::overlap::fp8::register_overlap_ops",
       "cache_dit::fp4::register_fp4_ops",
       "cache_dit::ulysses::register_ulysses_ops",
       "cache_dit::models::register_models_ops",
