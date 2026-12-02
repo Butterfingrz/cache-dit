@@ -9,6 +9,7 @@ import cache_dit.kernels.ulysses as ulysses_ops
 import cache_dit.kernels.cuda_ext as cuda_ext
 import cache_dit.kernels.fp4 as fp4_ops
 import cache_dit.kernels.fp8 as fp8_ops
+import cache_dit.kernels.overlap as overlap_ops
 import cache_dit.kernels.models as models_ops
 import cache_dit.kernels.svdquant as svdq_ops
 
@@ -24,6 +25,10 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("fp8_quantize_gemm", fp8_ops),
     ("fp8_quantize_swiglu", fp8_ops),
     ("fp8_gemm", fp8_ops),
+    ("configure_fp8_phb_transport", overlap_ops),
+    ("fp8_overlap_plan", overlap_ops),
+    ("overlap_fp8_gemm_allreduce", overlap_ops),
+    ("overlap_fp8_scaled_gemm_allreduce", overlap_ops),
     ("ulysses_fp4_o_permute_quant", ulysses_ops),
     ("ulysses_fp4_o_permute_dequant", ulysses_ops),
     ("ulysses_fp4_per_token_quant", ulysses_ops),
