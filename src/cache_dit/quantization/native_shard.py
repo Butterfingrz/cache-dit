@@ -10,8 +10,10 @@ import types
 import torch
 import torch.distributed as dist
 
+from ..kernels import fp8_gemm
 from ..logger import init_logger
-from .shard import ShardSpec, resolve_local_weight, resolve_style_flags
+from .fp8.linear import QW8A8Linear
+from .shard import ShardSpec, _all_gather_last_dim, resolve_local_weight, resolve_style_flags
 
 logger = init_logger(__name__)
 
@@ -66,7 +68,7 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
   for _, parent, child_name, child in _iter_named_children(module):
     if child.__class__.__name__ not in _NATIVE_CLASS_NAMES:
       continue
-    dense_weight = child.dequantize_weight().to(torch.bfloat16)
+    dense_weight = child.dequantize_weight()
     dense = torch.nn.Linear(
       child.in_features,
       child.out_features,
@@ -77,7 +79,7 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
     with torch.no_grad():
       dense.weight.copy_(dense_weight)
       if child.bias is not None:
-        dense.bias.copy_(child.bias.to(torch.bfloat16))
+        dense.bias.copy_(child.bias[:child.out_features])
     dense._cache_dit_native_kind = ("fp8" if child.__class__.__name__ == "QW8A8Linear" else "fp4")
     dense._cache_dit_native_mode = getattr(child, "mode", None)
     setattr(parent, child_name, dense)
@@ -90,37 +92,33 @@ def _native_shard_forward(self, x: torch.Tensor) -> torch.Tensor:
 
   spec: ShardSpec = self._cache_dit_tp_spec
   local_x = x.to_local() if isinstance(x, DTensor) else x
-  if spec.is_rowwise:
-    if spec.input_replicate or local_x.shape[-1] == spec.full_in_features:
-      chunk = spec.full_in_features // spec.tp_size
-      local_x = local_x[..., spec.tp_rank * chunk:(spec.tp_rank + 1) * chunk].contiguous()
-  elif local_x.shape[-1] != spec.full_in_features:
-    parts = [
-      torch.empty_like(local_x, memory_format=torch.contiguous_format) for _ in range(spec.tp_size)
-    ]
-    dist.all_gather(parts, local_x.contiguous(), group=spec.group)
-    local_x = torch.cat(parts, dim=-1)
-
-  if spec.is_rowwise:
-    bias = self.bias
-    self.bias = None
-    try:
-      out = self._cache_dit_base_forward(local_x)
-    finally:
-      self.bias = bias
-    dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
-    if bias is not None:
-      out = out + bias
+  if not spec.is_rowwise:
+    if local_x.shape[-1] != spec.full_in_features:
+      local_x = _all_gather_last_dim(local_x, spec)
+    out = self._cache_dit_base_forward(local_x)
+    if spec.is_colwise and spec.output_replicate:
+      return _all_gather_last_dim(out, spec)
     return out
 
-  out = self._cache_dit_base_forward(local_x)
-  if spec.is_colwise and spec.output_replicate:
-    parts = [
-      torch.empty_like(out, memory_format=torch.contiguous_format) for _ in range(spec.tp_size)
-    ]
-    dist.all_gather(parts, out.contiguous(), group=spec.group)
-    out = torch.cat(parts, dim=-1)
-  return out
+  if local_x.shape[-1] == spec.full_in_features:
+    chunk = (spec.full_in_features + spec.tp_size - 1) // spec.tp_size
+    local_x = local_x[..., spec.tp_rank * chunk:(spec.tp_rank + 1) * chunk]
+  bias = self.bias
+  if isinstance(self, QW8A8Linear):
+    qx, sx = self._quantize_input(local_x)
+    padded = fp8_gemm(qx, self.qweight, sx, self.wscales, mode=self.mode)
+    dist.all_reduce(padded, op=dist.ReduceOp.SUM, group=spec.group)
+    # Cropping before SUM would leave gaps between successive rows.
+    out = padded[:, :self.out_features].view(*local_x.shape[:-1], self.out_features)
+    return out if bias is None else out + bias[:self.out_features]
+
+  self.bias = None
+  try:
+    out = self._cache_dit_base_forward(local_x)
+  finally:
+    self.bias = bias
+  dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
+  return out if bias is None else out + bias
 
 
 def _install_native_shard(module: torch.nn.Module, spec: ShardSpec) -> None:
@@ -138,7 +136,6 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
   """
 
   from .fp4.linear import NVFP4Linear
-  from .fp8.linear import QW8A8Linear
 
   style_flags = getattr(module, "_tp_layer_style_flags", {})
   replaced = 0
@@ -176,8 +173,7 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
         local.bias.copy_(local_bias)
 
     if kind == "fp8":
-      quantized = QW8A8Linear.from_linear(local,
-                                          mode=getattr(child, "_cache_dit_native_mode", "per_row"))
+      quantized = QW8A8Linear.from_linear(local, mode=child._cache_dit_native_mode)
     else:
       quantized = NVFP4Linear.from_linear(local)
     setattr(parent, child_name, quantized)
